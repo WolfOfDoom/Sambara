@@ -19,7 +19,7 @@ En el dispositivo la app se muestra con el nombre **Galeria**.
 - Borrado de fotos, videos y carpetas solo con selección múltiple por
   presión larga, siempre con confirmación.
 - Reconexión automática si la sesión SMB se cierra por inactividad.
-- Interfaz oscura pulida, con transiciones suaves y carga tipo skeleton.
+- Interfaz en Jetpack Compose (versión 2.0), oscura y pulida, con transiciones suaves y carga tipo skeleton.
 
 ## Privacidad
 
