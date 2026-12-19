@@ -57,12 +57,20 @@ object SmbRepo {
 
     @Synchronized
     fun reset() {
-        try { share?.close() } catch (_: Exception) {}
-        try { session?.close() } catch (_: Exception) {}
-        try { connection?.close() } catch (_: Exception) {}
-        try { client?.close() } catch (_: Exception) {}
+        // Cerrar una conexión muerta puede bloquear hasta el timeout:
+        // se cierra en segundo plano y la reconexión no espera por ella.
+        val oldShare = share; val oldSession = session
+        val oldConnection = connection; val oldClient = client
         share = null; session = null; connection = null; client = null; key = ""
         lastSuccessAtMs = 0L
+        if (oldShare != null || oldConnection != null) {
+            Thread {
+                try { oldShare?.close() } catch (_: Exception) {}
+                try { oldSession?.close() } catch (_: Exception) {}
+                try { oldConnection?.close() } catch (_: Exception) {}
+                try { oldClient?.close() } catch (_: Exception) {}
+            }.apply { isDaemon = true }.start()
+        }
     }
 
     @Synchronized
@@ -73,16 +81,17 @@ object SmbRepo {
             val alive = try {
                 current.isConnected && (connection?.isConnected ?: false)
             } catch (_: Exception) { false }
-            val idleTooLong = lastSuccessAtMs != 0L &&
-                System.currentTimeMillis() - lastSuccessAtMs > IDLE_RECONNECT_MS
-            if (alive && !idleTooLong) return current
-            // Share/sesión cerrada o demasiado tiempo sin uso: reconectar
-            // de forma transparente antes de ejecutar la operación.
+            // Aunque haya pasado un rato, si el share sigue conectado se
+            // reutiliza: forzar reconexión por inactividad era lo que hacía
+            // lenta la primera carga tras dejar la app quieta. Si la sesión
+            // murió en silencio, la operación falla rápido (timeouts cortos)
+            // y run() reconecta una vez de forma transparente.
+            if (alive) return current
         }
         reset()
         val config = SmbjConfig.builder()
-            .withTimeout(30, TimeUnit.SECONDS)
-            .withSoTimeout(20, TimeUnit.SECONDS)
+            .withTimeout(12, TimeUnit.SECONDS)
+            .withSoTimeout(10, TimeUnit.SECONDS)
             .build()
         val c = SMBClient(config)
         val conn = c.connect(cfg.host)

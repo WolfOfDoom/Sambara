@@ -138,6 +138,10 @@ private val memCache = object : LruCache<String, Bitmap>(64 * 1024 * 1024) {
 }
 // Portadas perezosas: carpeta -> primera imagen (null = ya se buscó, no hay).
 private val coverCache = mutableMapOf<String, String?>()
+// Listado de cada carpeta con su hora: al volver a una carpeta ya vista
+// se muestra al instante y solo se refresca en segundo plano si caducó.
+private val gridCache = mutableMapOf<String, Pair<Long, List<Photo>>>()
+private const val GRID_CACHE_MS = 120_000L
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -631,6 +635,16 @@ private fun SambaraApp() {
                 )
             }
         }
+        // Degradado translúcido bajo la barra de estado (edge-to-edge),
+        // sin bloquear toques.
+        Box(
+            modifier = Modifier.fillMaxWidth().height(72.dp).align(Alignment.TopCenter)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent)
+                    )
+                )
+        )
         if (busy) LoadingOverlay()
     }
 
@@ -651,8 +665,8 @@ private fun SambaraApp() {
     if (showAbout) {
         val version = try {
             @Suppress("DEPRECATION")
-            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "2.0"
-        } catch (_: Exception) { "2.0" }
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "2.1"
+        } catch (_: Exception) { "2.1" }
         AlertDialog(
             onDismissRequest = { showAbout = false },
             containerColor = SurfaceCol,
@@ -671,10 +685,31 @@ private fun SambaraApp() {
                 }
             },
             text = {
-                Text(
-                    "Hecho con ❤️ por WolfOfDoom", color = TextDim, fontSize = 17.sp,
-                    textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "Hecho con ❤️ por WolfOfDoom", color = TextMain, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Galería para ver las fotos y videos de tu servidor casero " +
+                            "por SMB, sin subir nada a la nube: tus archivos se quedan en tu casa.",
+                        color = TextDim, fontSize = 15.sp, textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Hecha con Kotlin y Jetpack Compose · SMB con smbj",
+                        color = TextDim, fontSize = 14.sp, textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Gracias por usar Sambara 🫘",
+                        color = TextDim, fontSize = 14.sp, textAlign = TextAlign.Center
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = { showAbout = false }) {
@@ -689,7 +724,7 @@ private fun SambaraApp() {
             onDismissRequest = { showEaster = false },
             containerColor = SurfaceCol,
             title = { Text("🫘", fontSize = 28.sp) },
-            text = { Text("Tierno por fuera, hackerman por dentro.", color = TextDim) },
+            text = { Text("Esto es un easter egg", color = TextDim) },
             confirmButton = {
                 TextButton(onClick = { showEaster = false }) {
                     Text("¡Eso!", color = Accent)
@@ -889,7 +924,8 @@ private fun AlbumsScreen(
                         .forEach { dir -> out.add(Album(dir.name, join(c.folder, dir.name), -1, null)) }
                     out
                 }
-                coverCache.clear()
+                // No se limpia coverCache: las portadas ya encontradas se
+                // reutilizan y no se re-lista cada carpeta al reconectar.
                 onAlbumsLoaded(result)
             } catch (e: Exception) {
                 error = "No se pudo leer el servidor.\n${friendly(e)}"
@@ -1087,6 +1123,7 @@ private fun AlbumsScreen(
                                 else "$ok carpetas borradas ($deletedFiles archivos)",
                                 Toast.LENGTH_LONG
                             ).show()
+                            gridCache.clear()
                             onDeleted()
                         } else {
                             showMsg(
@@ -1179,8 +1216,16 @@ private fun GridScreen(
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmChosen by remember { mutableStateOf<List<Photo>?>(null) }
 
-    fun load() {
+    fun load(force: Boolean = false) {
         val cfg = loadConfig(ctx) ?: return
+        val cached = gridCache[album.path]
+        if (!force && cached != null) {
+            // Ya se vio esta carpeta: se muestra al instante desde caché y,
+            // si el listado caducó, se refresca detrás con la píldora sutil
+            // en vez de bloquear con skeleton y re-listar todo.
+            onPhotosLoaded(cached.second)
+            if (System.currentTimeMillis() - cached.first < GRID_CACHE_MS) return
+        }
         loading = true
         error = null
         scope.launch {
@@ -1191,9 +1236,12 @@ private fun GridScreen(
                         .sortedBy { it.name.lowercase() }
                         .map { Photo(it.name, join(album.path, it.name)) }
                 }
+                gridCache[album.path] = System.currentTimeMillis() to imgs
                 onPhotosLoaded(imgs)
             } catch (e: Exception) {
-                error = "No se pudo leer esta carpeta.\n${friendly(e)}"
+                if (gridCache[album.path] == null) {
+                    error = "No se pudo leer esta carpeta.\n${friendly(e)}"
+                }
             } finally {
                 loading = false
             }
@@ -1201,7 +1249,7 @@ private fun GridScreen(
     }
 
     LaunchedEffect(album.path, reloadKey) {
-        if (photos.isEmpty() || reloadKey > 0) load()
+        load()
     }
 
     BackHandler {
@@ -1213,7 +1261,7 @@ private fun GridScreen(
 
     Column(modifier = Modifier.fillMaxSize().background(Bg)) {
         Header(album.name) {
-            IconButton(onClick = { load() }) {
+            IconButton(onClick = { load(force = true) }) {
                 Text("↻", color = TextMain, fontSize = 26.sp)
             }
         }
@@ -1254,8 +1302,8 @@ private fun GridScreen(
                         ShimmerBox(Modifier.aspectRatio(1f), radius = 8)
                     }
                 }
-                error != null && photos.isEmpty() -> EmptyState(error!!) { load() }
-                photos.isEmpty() && !loading -> EmptyState("Esta carpeta está vacía") { load() }
+                error != null && photos.isEmpty() -> EmptyState(error!!) { load(force = true) }
+                photos.isEmpty() && !loading -> EmptyState("Esta carpeta está vacía") { load(force = true) }
                 else -> LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     modifier = Modifier.fillMaxSize(),
@@ -1381,6 +1429,7 @@ private fun GridScreen(
                                 Toast.LENGTH_LONG
                             ).show()
                         }
+                        gridCache.remove(album.path)
                         onDeleted()
                     }
                 }) { Text("Borrar", color = Danger) }
@@ -1392,8 +1441,8 @@ private fun GridScreen(
 @Composable
 private fun ThumbImage(path: String, dimmed: Boolean, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, path) {
-        value = withContext(Dispatchers.IO) { thumbBitmap(ctx, path) }
+    val bitmap by produceState<Bitmap?>(initialValue = memCache.get("t:$path"), path) {
+        if (value == null) value = withContext(Dispatchers.IO) { thumbBitmap(ctx, path) }
     }
     val alpha by animateFloatAsState(
         targetValue = when {
@@ -1464,6 +1513,8 @@ private fun ViewerScreen(
     var zoomView by remember { mutableStateOf<ZoomImageView?>(null) }
     var textureView by remember(photo.path) { mutableStateOf<TextureView?>(null) }
     var videoFile by remember(photo.path) { mutableStateOf<File?>(null) }
+    var videoPrepared by remember(photo.path) { mutableStateOf(false) }
+    var videoErrorShown by remember(photo.path) { mutableStateOf(false) }
 
     fun pausePlayer() {
         try {
@@ -1580,6 +1631,8 @@ private fun ViewerScreen(
                 mp.setSurface(Surface(surfaceTexture))
                 mp.setDataSource(file.absolutePath)
                 mp.setOnPreparedListener { p ->
+                    videoPrepared = true
+                    videoErrorShown = false
                     loading = false
                     applyVideoTransform(texture, p.videoWidth, p.videoHeight)
                     duration = p.duration.coerceAtLeast(0)
@@ -1587,6 +1640,8 @@ private fun ViewerScreen(
                     isPlaying = true
                     chromeVisible = true
                 }
+                // Avisos de buffering/rendimiento no son errores.
+                mp.setOnInfoListener { _, _, _ -> true }
                 mp.setOnVideoSizeChangedListener { _, w, h ->
                     applyVideoTransform(texture, w, h)
                 }
@@ -1595,19 +1650,42 @@ private fun ViewerScreen(
                     position = duration
                     chromeVisible = true
                 }
-                mp.setOnErrorListener { _, what, extra ->
-                    loading = false
-                    isPlaying = false
-                    chromeVisible = true
-                    showMsg(
-                        Msg(
-                            "No se pudo reproducir el video",
-                            "El formato o códec de «${photo.name}» no lo puede decodificar " +
-                                "esta tablet (error $what/$extra). Puedes usar Compartir para " +
-                                "abrirlo en otro reproductor, o atrás para volver a la carpeta."
-                        )
-                    )
-                    true
+                mp.setOnErrorListener { p, what, extra ->
+                    // MediaPlayer a veces reporta errores recuperables
+                    // (p. ej. -1004) aunque el video se está reproduciendo:
+                    // si ya preparó o está sonando, se ignora y no salta
+                    // ningún diálogo. Solo se avisa, una vez, si tras una
+                    // breve espera de verdad no hay reproducción.
+                    val playingNow = try { p.isPlaying } catch (_: Exception) { false }
+                    val progressed = try { p.currentPosition > 0 } catch (_: Exception) { false }
+                    if (videoPrepared || playingNow || progressed) {
+                        loading = false
+                        true
+                    } else {
+                        scope.launch {
+                            delay(1200)
+                            val alive = try {
+                                videoPrepared || p.isPlaying || p.currentPosition > 0
+                            } catch (_: Exception) { false }
+                            if (!alive && !videoErrorShown && player === p) {
+                                videoErrorShown = true
+                                loading = false
+                                isPlaying = false
+                                chromeVisible = true
+                                showMsg(
+                                    Msg(
+                                        "No se pudo reproducir el video",
+                                        "El formato o códec de «${photo.name}» no lo puede decodificar " +
+                                            "esta tablet (error $what/$extra). Puedes usar Compartir para " +
+                                            "abrirlo en otro reproductor, o atrás para volver a la carpeta."
+                                    )
+                                )
+                            } else if (alive) {
+                                loading = false
+                            }
+                        }
+                        true
+                    }
                 }
                 mp.prepareAsync()
             } catch (e: Exception) {
@@ -1863,6 +1941,7 @@ private fun ViewerScreen(
                                 ctx, if (video) "Video borrado" else "Foto borrada",
                                 Toast.LENGTH_SHORT
                             ).show()
+                            gridCache.clear()
                             onPhotosChanged(remaining)
                             if (remaining.isEmpty()) onBack()
                             else onIndexChange(minOf(index, remaining.size - 1))
